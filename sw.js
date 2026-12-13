@@ -1,4 +1,4 @@
-const CACHE_NAME = 'visitemaison-v4';
+const CACHE_NAME = 'visitemaison-v5';
 const ASSETS = [
   './',
   './index.html',

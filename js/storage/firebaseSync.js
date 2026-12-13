@@ -134,6 +134,28 @@ function getHousePhotosCol(workspaceId, houseId) {
   return fsMod.collection(db, 'workspaces', workspaceId, 'houses', houseId, 'photos');
 }
 
+function withTimeout(promise, ms = 10000, label = 'Firebase') {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} ne répond pas (délai dépassé). Vérifiez que Firestore Database est activé et les règles configurées.`));
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function formatFirestoreError(err) {
+  const code = err?.code || '';
+  const msg = String(err?.message || err || '');
+  if (code === 'permission-denied' || msg.includes('PERMISSION_DENIED') || msg.includes('Permission denied')) {
+    return 'Accès Firestore refusé (403). Vérifiez dans la console Firebase que Firestore Database est créé et que les règles autorisent la lecture/écriture.';
+  }
+  if (code === 'unavailable' || msg.includes('offline')) {
+    return 'Firebase injoignable. Vos données restent sauvegardées en local.';
+  }
+  return msg || 'Erreur de synchronisation Firebase';
+}
+
 /**
  * Envoie une fiche maison vers Firestore.
  * Les photos sont stockées dans une sous-collection dédiée pour éviter la limite de 1 Mio.
@@ -142,7 +164,7 @@ export async function pushHouseToCloud(house) {
   const settings = getSyncSettings();
   if (!settings.enabled || !navigator.onLine) return false;
 
-  await initFirebase();
+  await withTimeout(initFirebase(), 10000, 'Connexion Firebase');
   const wsId = settings.workspaceId || 'notre-maison';
 
   const { photos = [], ...houseData } = house;
@@ -155,11 +177,19 @@ export async function pushHouseToCloud(house) {
     houseData.sketchDataUrl = await ensureCloudPhotoSize(houseData.sketchDataUrl, 500000);
   }
 
-  await fsMod.setDoc(getHouseDocRef(wsId, house.id), houseData, { merge: true });
+  try {
+    await withTimeout(
+      fsMod.setDoc(getHouseDocRef(wsId, house.id), houseData, { merge: true }),
+      10000,
+      'Écriture Firestore'
+    );
+  } catch (err) {
+    throw new Error(formatFirestoreError(err));
+  }
 
   // Synchronisation de la sous-collection photos
   const photosCol = getHousePhotosCol(wsId, house.id);
-  const existingSnap = await fsMod.getDocs(photosCol);
+  const existingSnap = await withTimeout(fsMod.getDocs(photosCol), 10000, 'Lecture photos Firestore');
   const existingIds = new Set(existingSnap.docs.map((d) => d.id));
   const localIds = new Set();
 
@@ -168,20 +198,28 @@ export async function pushHouseToCloud(house) {
     if (!existingIds.has(p.id)) {
       const compactUrl = await ensureCloudPhotoSize(p.dataUrl);
       if (compactUrl) {
-        await fsMod.setDoc(fsMod.doc(photosCol, p.id), {
-          id: p.id,
-          room: p.room || 'Autre',
-          comment: p.comment || '',
-          dataUrl: compactUrl,
-          createdAt: p.createdAt || new Date().toISOString()
-        });
+        await withTimeout(
+          fsMod.setDoc(fsMod.doc(photosCol, p.id), {
+            id: p.id,
+            room: p.room || 'Autre',
+            comment: p.comment || '',
+            dataUrl: compactUrl,
+            createdAt: p.createdAt || new Date().toISOString()
+          }),
+          15000,
+          'Envoi photo Firestore'
+        );
       }
     } else {
       // Mettre à jour les métadonnées (pièce / commentaire) sans réuploader l'image
-      await fsMod.setDoc(
-        fsMod.doc(photosCol, p.id),
-        { room: p.room || 'Autre', comment: p.comment || '' },
-        { merge: true }
+      await withTimeout(
+        fsMod.setDoc(
+          fsMod.doc(photosCol, p.id),
+          { room: p.room || 'Autre', comment: p.comment || '' },
+          { merge: true }
+        ),
+        10000,
+        'Mise à jour photo Firestore'
       );
     }
   }
@@ -189,7 +227,7 @@ export async function pushHouseToCloud(house) {
   // Supprimer du cloud les photos supprimées localement
   for (const remoteId of existingIds) {
     if (!localIds.has(remoteId)) {
-      await fsMod.deleteDoc(fsMod.doc(photosCol, remoteId));
+      await withTimeout(fsMod.deleteDoc(fsMod.doc(photosCol, remoteId)), 10000, 'Suppression photo Firestore');
     }
   }
 
@@ -253,15 +291,20 @@ export function stopCloudListener() {
 export async function pullAllHousesFromCloud() {
   const settings = getSyncSettings();
   if (!settings.enabled || !navigator.onLine) return null;
-  await initFirebase();
+  await withTimeout(initFirebase(), 10000, 'Connexion Firebase');
   const wsId = settings.workspaceId || 'notre-maison';
-  const snap = await fsMod.getDocs(getWorkspaceHousesCol(wsId));
-  return snap.docs.map((d) => ({ ...d.data(), id: d.id }));
+  try {
+    const snap = await withTimeout(fsMod.getDocs(getWorkspaceHousesCol(wsId)), 10000, 'Lecture Firestore');
+    return snap.docs.map((d) => ({ ...d.data(), id: d.id }));
+  } catch (err) {
+    throw new Error(formatFirestoreError(err));
+  }
 }
 
 /**
  * Démarre l'écoute temps réel de l'espace partagé sur Firestore.
- * Effectue d'abord une lecture directe (getDocs) pour éviter les blocages WebChannel sur mobile.
+ * Effectue d'abord une lecture directe (getDocs) pour éviter les blocages WebChannel sur mobile
+ * et remonter immédiatement les erreurs de droits (403 / permission-denied).
  * @param {Function} onRemoteSnapshot - appelé avec { houses, deletedIds }
  * @param {Function} onStatus - appelé avec ('syncing' | 'online' | 'offline' | 'error', message)
  */
@@ -279,17 +322,18 @@ export async function startCloudListener(onRemoteSnapshot, onStatus) {
 
   onStatus?.('syncing', 'Connexion à Firebase...');
   try {
-    await initFirebase();
+    await withTimeout(initFirebase(), 10000, 'Connexion Firebase');
     const wsId = settings.workspaceId || 'notre-maison';
 
-    // 1. Lecture HTTP immédiate (fiable même si le flux temps réel est ralenti sur mobile)
+    // 1. Lecture HTTP immédiate (détecte tout de suite un 403 / règles Firestore invalides)
     try {
-      const initialSnap = await fsMod.getDocs(getWorkspaceHousesCol(wsId));
+      const initialSnap = await withTimeout(fsMod.getDocs(getWorkspaceHousesCol(wsId)), 10000, 'Lecture Firestore');
       const initialHouses = initialSnap.docs.map((d) => ({ ...d.data(), id: d.id }));
       onRemoteSnapshot({ houses: initialHouses, deletedIds: [] });
       onStatus?.('online', `Synchro active (${wsId}) • ${initialHouses.length} fiche(s)`);
     } catch (readErr) {
-      console.warn('[Firebase] Lecture initiale échouée :', readErr?.message || readErr);
+      onStatus?.('error', formatFirestoreError(readErr));
+      return; // Ne pas démarrer un onSnapshot voué à boucler
     }
 
     // 2. Écoute temps réel continue
@@ -307,15 +351,11 @@ export async function startCloudListener(onRemoteSnapshot, onStatus) {
       },
       (err) => {
         console.error('[Firebase] Erreur snapshot :', err);
-        const msg =
-          err?.code === 'permission-denied'
-            ? 'Accès Firestore refusé (vérifiez les règles)'
-            : err?.message || 'Erreur de synchronisation';
-        onStatus?.('error', msg);
+        onStatus?.('error', formatFirestoreError(err));
       }
     );
   } catch (err) {
     console.error('[Firebase] Erreur init :', err);
-    onStatus?.('error', err?.message || 'Impossible de joindre Firebase');
+    onStatus?.('error', formatFirestoreError(err));
   }
 }
