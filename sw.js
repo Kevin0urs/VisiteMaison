@@ -1,4 +1,4 @@
-const CACHE_NAME = 'visitemaison-v2';
+const CACHE_NAME = 'visitemaison-v3';
 const ASSETS = [
   './',
   './index.html',
@@ -7,6 +7,7 @@ const ASSETS = [
   './js/app.js',
   './js/data/defaults.js',
   './js/storage/db.js',
+  './js/storage/firebaseSync.js',
   './js/importers/notionImporter.js',
   './js/exporters/excelExporter.js',
   './js/exporters/pdfExporter.js',

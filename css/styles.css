@@ -125,6 +125,45 @@ html, body {
   font-weight: 600;
 }
 
+.sync-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sync-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.sync-dot.online { background: var(--success); box-shadow: 0 0 0 3px var(--success-soft); }
+.sync-dot.syncing { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.sync-dot.offline { background: var(--text-muted); }
+.sync-dot.error { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+
+.sync-status-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.sync-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sync-toggle input { width: 18px; height: 18px; accent-color: var(--primary); }
+
 /* Navigation des sections */
 .house-nav {
   position: sticky;

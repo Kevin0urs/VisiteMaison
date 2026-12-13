@@ -11,6 +11,15 @@ import {
   createEmptyHouse
 } from './data/defaults.js';
 import { deleteHouse, getAllHouses, saveHouse } from './storage/db.js';
+import {
+  deleteHouseFromCloud,
+  fetchHousePhotosFromCloud,
+  getSyncSettings,
+  pushAllLocalHouses,
+  pushHouseToCloud,
+  saveSyncSettings,
+  startCloudListener
+} from './storage/firebaseSync.js';
 import { parseNotionText, readNotionFile } from './importers/notionImporter.js';
 import { exportHousesToExcel } from './exporters/excelExporter.js';
 import { exportHouseToPdf } from './exporters/pdfExporter.js';
@@ -55,17 +64,40 @@ function getCurrentHouse() {
   return state.houses.find((h) => h.id === state.currentHouseId) || null;
 }
 
+function updateSyncUi(status, message) {
+  const dot = $('#sync-dot');
+  const modalDot = $('#sync-modal-dot');
+  const lbl = $('#sync-label');
+  const statusText = $('#sync-status-text');
+  if (dot) dot.className = `sync-dot ${status}`;
+  if (modalDot) modalDot.className = `sync-dot ${status}`;
+  if (lbl) {
+    const map = { online: 'Synchro', syncing: 'Synchro…', offline: 'Local', error: 'Cloud !' };
+    lbl.textContent = map[status] || 'Cloud';
+  }
+  if (statusText && message) statusText.textContent = message;
+}
+
+async function persistAndSync(house) {
+  await saveHouse(house);
+  try {
+    await pushHouseToCloud(house);
+  } catch (err) {
+    console.warn('[Sync] Push différé (sauvegarde locale OK) :', err?.message || err);
+  }
+}
+
 function scheduleSave(house) {
   const ind = $('#save-indicator');
   ind.textContent = 'Enregistrement...';
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(async () => {
-    await saveHouse(house);
+    await persistAndSync(house);
     ind.textContent = 'Enregistré ✓';
     setTimeout(() => {
       if (ind.textContent === 'Enregistré ✓') ind.textContent = '';
     }, 1800);
-  }, 250);
+  }, 350);
 }
 
 /* ==========================================================================
@@ -827,11 +859,13 @@ function bindEvents() {
   // Nouvelle visite
   const createNew = async () => {
     const house = createEmptyHouse();
-    await saveHouse(house);
-    state.houses.unshift(house);
+    if (!state.houses.some((x) => x.id === house.id)) {
+      state.houses.unshift(house);
+    }
     setView('house', house.id);
     switchTab('express');
     showToast('Nouvelle fiche créée');
+    await persistAndSync(house);
   };
   $('#btn-new-house').addEventListener('click', createNew);
   $('#btn-empty-new').addEventListener('click', createNew);
@@ -867,10 +901,12 @@ function bindEvents() {
       copy.id = `house_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       copy.general.nom = `${src.general.nom} (Copie)`;
       copy.createdAt = new Date().toISOString();
-      await saveHouse(copy);
-      state.houses.unshift(copy);
+      if (!state.houses.some((x) => x.id === copy.id)) {
+        state.houses.unshift(copy);
+      }
       renderDashboard();
       showToast('Visite dupliquée');
+      await persistAndSync(copy);
       return;
     }
 
@@ -879,7 +915,7 @@ function bindEvents() {
       const h = state.houses.find((x) => x.id === archId);
       if (!h) return;
       h.archived = !h.archived;
-      await saveHouse(h);
+      await persistAndSync(h);
       renderDashboard();
       showToast(h.archived ? 'Visite archivée' : 'Visite restaurée');
       return;
@@ -889,6 +925,7 @@ function bindEvents() {
     if (delId) {
       if (!confirm('Supprimer définitivement cette fiche maison ?')) return;
       await deleteHouse(delId);
+      deleteHouseFromCloud(delId).catch(() => {});
       state.houses = state.houses.filter((x) => x.id !== delId);
       renderDashboard();
       showToast('Visite supprimée');
@@ -1043,7 +1080,7 @@ function bindEvents() {
           showToast(`Erreur sur ${f.name}`);
         }
       }
-      await saveHouse(house);
+      await persistAndSync(house);
       if (state.currentTab === 'photos') renderHouseTab();
       showToast(`${files.length} photo(s) ajoutée(s)`);
       t.value = '';
@@ -1231,12 +1268,14 @@ function bindEvents() {
       general: state.pendingImport.general,
       notesText: state.pendingImport.notesText || ''
     });
-    await saveHouse(house);
-    state.houses.unshift(house);
+    if (!state.houses.some((x) => x.id === house.id)) {
+      state.houses.unshift(house);
+    }
     closeModal('modal-import');
     setView('house', house.id);
     switchTab('infos');
     showToast('Fiche importée depuis Notion !');
+    await persistAndSync(house);
   });
 
   // Modal Export
@@ -1261,13 +1300,144 @@ function bindEvents() {
     showToast('Excel global téléchargé');
   });
 
+  // Modal Synchronisation Firebase & Sauvegarde locale
+  $('#btn-sync-modal').addEventListener('click', () => {
+    const s = getSyncSettings();
+    $('#sync-enabled').checked = !!s.enabled;
+    $('#sync-workspace-id').value = s.workspaceId || 'notre-maison';
+    $('#sync-user-name').value = s.userName || '';
+    openModal('modal-sync');
+  });
+
+  $('#btn-sync-save').addEventListener('click', () => {
+    const next = saveSyncSettings({
+      enabled: $('#sync-enabled').checked,
+      workspaceId: $('#sync-workspace-id').value.trim() || 'notre-maison',
+      userName: $('#sync-user-name').value.trim()
+    });
+    $('#sync-workspace-id').value = next.workspaceId;
+    startRealtimeSync();
+    showToast(next.enabled ? `Connecté à l'espace "${next.workspaceId}"` : 'Mode local uniquement');
+  });
+
+  $('#btn-sync-push-all').addEventListener('click', async () => {
+    if (state.houses.length === 0) return showToast('Aucune fiche locale à envoyer');
+    updateSyncUi('syncing', 'Envoi des fiches locales vers Firebase...');
+    try {
+      const count = await pushAllLocalHouses(state.houses);
+      updateSyncUi('online', `${count} fiche(s) synchronisée(s)`);
+      showToast(`${count} fiche(s) envoyée(s) vers le Cloud !`);
+    } catch (err) {
+      updateSyncUi('error', err?.message || 'Erreur lors de l’envoi');
+      showToast('Erreur d’envoi vers Firebase');
+    }
+  });
+
+  // Sauvegarde locale JSON (Export / Import)
+  $('#btn-backup-export').addEventListener('click', () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      app: 'VisiteMaison',
+      houses: state.houses
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `VisiteMaison_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    showToast('Sauvegarde JSON téléchargée');
+  });
+
+  $('#btn-backup-import').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const imported = Array.isArray(parsed) ? parsed : parsed.houses || [];
+      let count = 0;
+      for (const h of imported) {
+        if (!h.id) continue;
+        await persistAndSync(h);
+        const idx = state.houses.findIndex((x) => x.id === h.id);
+        if (idx >= 0) state.houses[idx] = h;
+        else state.houses.push(h);
+        count++;
+      }
+      state.houses.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+      renderDashboard();
+      showToast(`${count} fiche(s) restaurée(s) !`);
+    } catch {
+      showToast('Fichier JSON invalide');
+    }
+    e.target.value = '';
+  });
+
   // Statut hors-ligne
   const updateOnline = () => {
     $('#offline-badge').classList.toggle('hidden', navigator.onLine);
+    if (navigator.onLine) startRealtimeSync();
+    else updateSyncUi('offline', 'Hors-ligne (sauvegarde locale IndexedDB active)');
   };
   window.addEventListener('online', updateOnline);
   window.addEventListener('offline', updateOnline);
   updateOnline();
+}
+
+/* ==========================================================================
+   Synchronisation temps réel Firebase -> État local + Sauvegarde IndexedDB
+   ========================================================================== */
+
+function startRealtimeSync() {
+  startCloudListener(
+    async ({ houses: remoteHouses, deletedIds }) => {
+      let changed = false;
+
+      // Suppressions distantes
+      for (const id of deletedIds) {
+        const exists = state.houses.some((h) => h.id === id);
+        if (exists) {
+          state.houses = state.houses.filter((h) => h.id !== id);
+          await deleteHouse(id);
+          changed = true;
+        }
+      }
+
+      // Ajouts & mises à jour distantes (fusion par horodatage updatedAt)
+      for (const remote of remoteHouses) {
+        const localIdx = state.houses.findIndex((h) => h.id === remote.id);
+        const local = localIdx >= 0 ? state.houses[localIdx] : null;
+        const remoteTime = new Date(remote.updatedAt || 0).getTime();
+        const localTime = local ? new Date(local.updatedAt || 0).getTime() : -1;
+
+        if (!local || remoteTime > localTime) {
+          let mergedPhotos = local?.photos || [];
+          if ((remote.photoCount || 0) !== mergedPhotos.length || !local) {
+            const cloudPhotos = await fetchHousePhotosFromCloud(remote.id).catch(() => null);
+            if (cloudPhotos) mergedPhotos = cloudPhotos;
+          }
+          const merged = { ...remote, photos: mergedPhotos };
+          if (localIdx >= 0) state.houses[localIdx] = merged;
+          else state.houses.push(merged);
+          await saveHouse(merged); // Sauvegarde locale de secours systématique
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        state.houses.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+        const activeTag = document.activeElement?.tagName;
+        const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+        if (state.view === 'dashboard') renderDashboard();
+        else if (state.view === 'compare') renderCompareView();
+        else if (state.view === 'house' && !isTyping) renderHouseTab();
+      }
+    },
+    updateSyncUi
+  );
 }
 
 /* ==========================================================================

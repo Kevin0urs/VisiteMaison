@@ -32,6 +32,10 @@
       <div class="header-actions">
         <span id="offline-badge" class="badge badge-offline hidden" title="Mode hors-ligne actif">Hors-ligne</span>
         <span id="save-indicator" class="save-indicator" aria-live="polite"></span>
+        <button id="btn-sync-modal" class="btn btn-outline btn-sm sync-btn" type="button" title="Synchronisation collaborative Firebase">
+          <span id="sync-dot" class="sync-dot offline" aria-hidden="true"></span>
+          <span id="sync-label">Cloud</span>
+        </button>
         <button id="btn-toggle-express" class="btn btn-accent btn-sm hidden" type="button" aria-pressed="false">
           ⚡ Visite Express
         </button>
@@ -191,6 +195,58 @@
             <p class="muted">Un onglet par maison + un onglet Comparatif global.</p>
           </div>
         </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Synchronisation Firebase & Sauvegarde locale -->
+  <div id="modal-sync" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-sync-title">
+    <div class="modal-backdrop" data-close-modal="modal-sync"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="modal-sync-title">☁️ Collaboration & Sauvegarde</h2>
+        <button class="btn-icon" data-close-modal="modal-sync" type="button" aria-label="Fermer">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="sync-status-banner" class="sync-status-banner">
+          <span class="sync-dot offline" id="sync-modal-dot"></span>
+          <span id="sync-status-text">Sauvegarde locale active (IndexedDB)</span>
+        </div>
+
+        <label class="sync-toggle">
+          <input type="checkbox" id="sync-enabled">
+          <span>Activer la synchronisation collaborative Firebase</span>
+        </label>
+
+        <div class="form-group">
+          <label for="sync-workspace-id">Code d'espace partagé</label>
+          <input type="text" id="sync-workspace-id" placeholder="ex : notre-maison">
+          <span class="muted" style="font-size:0.78rem;">Toutes les personnes saisissant le même code partagent les mêmes fiches en temps réel.</span>
+        </div>
+
+        <div class="form-group">
+          <label for="sync-user-name">Votre prénom / nom</label>
+          <input type="text" id="sync-user-name" placeholder="ex : Kevin">
+        </div>
+
+        <div class="toolbar-actions">
+          <button id="btn-sync-save" class="btn btn-primary btn-sm" type="button">Enregistrer & Connecter</button>
+          <button id="btn-sync-push-all" class="btn btn-secondary btn-sm" type="button">⬆️ Envoyer tout vers le Cloud</button>
+        </div>
+
+        <hr style="border:none;border-top:1px solid var(--border);margin:4px 0;">
+
+        <div>
+          <strong style="font-size:0.9rem;">💾 Sauvegarde locale de secours (JSON)</strong>
+          <p class="muted" style="margin:4px 0 10px;">En plus d'IndexedDB, vous pouvez exporter ou restaurer une copie complète sur votre appareil.</p>
+          <div class="toolbar-actions">
+            <button id="btn-backup-export" class="btn btn-outline btn-sm" type="button">⬇️ Exporter JSON</button>
+            <label class="btn btn-outline btn-sm" style="cursor:pointer;">
+              ⬆️ Importer JSON
+              <input type="file" id="btn-backup-import" accept=".json" class="sr-only">
+            </label>
+          </div>
+        </div>
       </div>
     </div>
   </div>
