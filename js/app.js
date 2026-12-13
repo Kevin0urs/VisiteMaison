@@ -15,6 +15,7 @@ import {
   deleteHouseFromCloud,
   fetchHousePhotosFromCloud,
   getSyncSettings,
+  pullAllHousesFromCloud,
   pushAllLocalHouses,
   pushHouseToCloud,
   saveSyncSettings,
@@ -1320,6 +1321,23 @@ function bindEvents() {
     showToast(next.enabled ? `Connecté à l'espace "${next.workspaceId}"` : 'Mode local uniquement');
   });
 
+  $('#btn-sync-pull-all').addEventListener('click', async () => {
+    updateSyncUi('syncing', 'Récupération depuis Firebase...');
+    try {
+      const remoteHouses = await pullAllHousesFromCloud();
+      if (!remoteHouses) {
+        updateSyncUi('offline', 'Hors-ligne ou synchro désactivée');
+        return;
+      }
+      await mergeRemoteHouses(remoteHouses, []);
+      updateSyncUi('online', `Synchro active (${getSyncSettings().workspaceId}) • ${remoteHouses.length} fiche(s)`);
+      showToast(`${remoteHouses.length} fiche(s) récupérée(s) depuis le Cloud`);
+    } catch (err) {
+      updateSyncUi('error', err?.message || 'Erreur de lecture Firebase');
+      showToast('Erreur de récupération Firebase');
+    }
+  });
+
   $('#btn-sync-push-all').addEventListener('click', async () => {
     if (state.houses.length === 0) return showToast('Aucune fiche locale à envoyer');
     updateSyncUi('syncing', 'Envoi des fiches locales vers Firebase...');
@@ -1391,50 +1409,54 @@ function bindEvents() {
    Synchronisation temps réel Firebase -> État local + Sauvegarde IndexedDB
    ========================================================================== */
 
+async function mergeRemoteHouses(remoteHouses, deletedIds = []) {
+  let changed = false;
+
+  // Suppressions distantes
+  for (const id of deletedIds) {
+    const exists = state.houses.some((h) => h.id === id);
+    if (exists) {
+      state.houses = state.houses.filter((h) => h.id !== id);
+      await deleteHouse(id);
+      changed = true;
+    }
+  }
+
+  // Ajouts & mises à jour distantes (fusion par horodatage updatedAt)
+  for (const remote of remoteHouses) {
+    const localIdx = state.houses.findIndex((h) => h.id === remote.id);
+    const local = localIdx >= 0 ? state.houses[localIdx] : null;
+    const remoteTime = new Date(remote.updatedAt || 0).getTime();
+    const localTime = local ? new Date(local.updatedAt || 0).getTime() : -1;
+
+    if (!local || remoteTime > localTime) {
+      let mergedPhotos = local?.photos || [];
+      if ((remote.photoCount || 0) !== mergedPhotos.length || !local) {
+        const cloudPhotos = await fetchHousePhotosFromCloud(remote.id).catch(() => null);
+        if (cloudPhotos) mergedPhotos = cloudPhotos;
+      }
+      const merged = { ...remote, photos: mergedPhotos };
+      if (localIdx >= 0) state.houses[localIdx] = merged;
+      else state.houses.push(merged);
+      await saveHouse(merged); // Sauvegarde locale de secours systématique
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    state.houses.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+    const activeTag = document.activeElement?.tagName;
+    const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+    if (state.view === 'dashboard') renderDashboard();
+    else if (state.view === 'compare') renderCompareView();
+    else if (state.view === 'house' && !isTyping) renderHouseTab();
+  }
+}
+
 function startRealtimeSync() {
   startCloudListener(
     async ({ houses: remoteHouses, deletedIds }) => {
-      let changed = false;
-
-      // Suppressions distantes
-      for (const id of deletedIds) {
-        const exists = state.houses.some((h) => h.id === id);
-        if (exists) {
-          state.houses = state.houses.filter((h) => h.id !== id);
-          await deleteHouse(id);
-          changed = true;
-        }
-      }
-
-      // Ajouts & mises à jour distantes (fusion par horodatage updatedAt)
-      for (const remote of remoteHouses) {
-        const localIdx = state.houses.findIndex((h) => h.id === remote.id);
-        const local = localIdx >= 0 ? state.houses[localIdx] : null;
-        const remoteTime = new Date(remote.updatedAt || 0).getTime();
-        const localTime = local ? new Date(local.updatedAt || 0).getTime() : -1;
-
-        if (!local || remoteTime > localTime) {
-          let mergedPhotos = local?.photos || [];
-          if ((remote.photoCount || 0) !== mergedPhotos.length || !local) {
-            const cloudPhotos = await fetchHousePhotosFromCloud(remote.id).catch(() => null);
-            if (cloudPhotos) mergedPhotos = cloudPhotos;
-          }
-          const merged = { ...remote, photos: mergedPhotos };
-          if (localIdx >= 0) state.houses[localIdx] = merged;
-          else state.houses.push(merged);
-          await saveHouse(merged); // Sauvegarde locale de secours systématique
-          changed = true;
-        }
-      }
-
-      if (changed) {
-        state.houses.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
-        const activeTag = document.activeElement?.tagName;
-        const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
-        if (state.view === 'dashboard') renderDashboard();
-        else if (state.view === 'compare') renderCompareView();
-        else if (state.view === 'house' && !isTyping) renderHouseTab();
-      }
+      await mergeRemoteHouses(remoteHouses, deletedIds);
     },
     updateSyncUi
   );

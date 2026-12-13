@@ -71,7 +71,14 @@ export async function initFirebase() {
     authMod = await import(`${base}/firebase-auth.js`);
 
     fbApp = appMod.getApps?.().length ? appMod.getApp() : appMod.initializeApp(FIREBASE_CONFIG);
-    db = fsMod.getFirestore(fbApp);
+    try {
+      db = fsMod.initializeFirestore(fbApp, {
+        experimentalAutoDetectLongPolling: true,
+        useFetchStreams: false
+      });
+    } catch {
+      db = fsMod.getFirestore(fbApp);
+    }
     auth = authMod.getAuth(fbApp);
 
     // Authentification anonyme silencieuse (si activée dans la console Firebase)
@@ -241,7 +248,20 @@ export function stopCloudListener() {
 }
 
 /**
+ * Récupère immédiatement toutes les fiches d'un espace (requête HTTP simple, fiable sur mobile).
+ */
+export async function pullAllHousesFromCloud() {
+  const settings = getSyncSettings();
+  if (!settings.enabled || !navigator.onLine) return null;
+  await initFirebase();
+  const wsId = settings.workspaceId || 'notre-maison';
+  const snap = await fsMod.getDocs(getWorkspaceHousesCol(wsId));
+  return snap.docs.map((d) => ({ ...d.data(), id: d.id }));
+}
+
+/**
  * Démarre l'écoute temps réel de l'espace partagé sur Firestore.
+ * Effectue d'abord une lecture directe (getDocs) pour éviter les blocages WebChannel sur mobile.
  * @param {Function} onRemoteSnapshot - appelé avec { houses, deletedIds }
  * @param {Function} onStatus - appelé avec ('syncing' | 'online' | 'offline' | 'error', message)
  */
@@ -262,6 +282,17 @@ export async function startCloudListener(onRemoteSnapshot, onStatus) {
     await initFirebase();
     const wsId = settings.workspaceId || 'notre-maison';
 
+    // 1. Lecture HTTP immédiate (fiable même si le flux temps réel est ralenti sur mobile)
+    try {
+      const initialSnap = await fsMod.getDocs(getWorkspaceHousesCol(wsId));
+      const initialHouses = initialSnap.docs.map((d) => ({ ...d.data(), id: d.id }));
+      onRemoteSnapshot({ houses: initialHouses, deletedIds: [] });
+      onStatus?.('online', `Synchro active (${wsId}) • ${initialHouses.length} fiche(s)`);
+    } catch (readErr) {
+      console.warn('[Firebase] Lecture initiale échouée :', readErr?.message || readErr);
+    }
+
+    // 2. Écoute temps réel continue
     unsubscribeHouses = fsMod.onSnapshot(
       getWorkspaceHousesCol(wsId),
       async (snapshot) => {
@@ -272,7 +303,7 @@ export async function startCloudListener(onRemoteSnapshot, onStatus) {
           .map((c) => c.doc.id);
 
         onRemoteSnapshot({ houses: remoteHouses, deletedIds });
-        onStatus?.('online', `Synchro active (${wsId})`);
+        onStatus?.('online', `Synchro active (${wsId}) • ${remoteHouses.length} fiche(s)`);
       },
       (err) => {
         console.error('[Firebase] Erreur snapshot :', err);
