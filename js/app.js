@@ -14,11 +14,15 @@ import { deleteHouse, getAllHouses, saveHouse } from './storage/db.js';
 import {
   deleteHouseFromCloud,
   fetchHousePhotosFromCloud,
+  getCurrentUser,
   getSyncSettings,
+  onAuthChange,
   pullAllHousesFromCloud,
   pushAllLocalHouses,
   pushHouseToCloud,
   saveSyncSettings,
+  signInWithGoogle,
+  signOutGoogle,
   startCloudListener
 } from './storage/firebaseSync.js';
 import { parseNotionText, readNotionFile } from './importers/notionImporter.js';
@@ -1301,13 +1305,53 @@ function bindEvents() {
     showToast('Excel global téléchargé');
   });
 
+function updateAuthUi(user) {
+  const signedOut = $('#auth-signed-out');
+  const signedIn = $('#auth-signed-in');
+  const emailEl = $('#auth-user-email');
+  if (!signedOut || !signedIn || !emailEl) return;
+
+  if (user && !user.isAnonymous) {
+    signedOut.classList.add('hidden');
+    signedIn.classList.remove('hidden');
+    emailEl.textContent = `✅ ${user.email || 'Compte Google connecté'}`;
+  } else {
+    signedOut.classList.remove('hidden');
+    signedIn.classList.add('hidden');
+    emailEl.textContent = '';
+  }
+}
+
   // Modal Synchronisation Firebase & Sauvegarde locale
   $('#btn-sync-modal').addEventListener('click', () => {
     const s = getSyncSettings();
     $('#sync-enabled').checked = !!s.enabled;
     $('#sync-workspace-id').value = s.workspaceId || 'notre-maison';
     $('#sync-user-name').value = s.userName || '';
+    updateAuthUi(getCurrentUser());
     openModal('modal-sync');
+  });
+
+  $('#btn-google-signin').addEventListener('click', async () => {
+    try {
+      updateSyncUi('syncing', 'Connexion Google en cours...');
+      const user = await signInWithGoogle();
+      if (user) {
+        updateAuthUi(user);
+        showToast(`Connecté : ${user.email}`);
+        startRealtimeSync();
+      }
+    } catch (err) {
+      updateSyncUi('error', err?.message || 'Connexion Google annulée ou refusée');
+      showToast('Échec de la connexion Google');
+    }
+  });
+
+  $('#btn-google-signout').addEventListener('click', async () => {
+    await signOutGoogle();
+    updateAuthUi(null);
+    updateSyncUi('offline', 'Déconnecté (sauvegarde locale active)');
+    showToast('Déconnecté de Google');
   });
 
   $('#btn-sync-save').addEventListener('click', () => {
@@ -1402,6 +1446,12 @@ function bindEvents() {
   };
   window.addEventListener('online', updateOnline);
   window.addEventListener('offline', updateOnline);
+  onAuthChange((user) => {
+    updateAuthUi(user);
+    if (user && !user.isAnonymous && navigator.onLine) {
+      startRealtimeSync();
+    }
+  });
   updateOnline();
 }
 

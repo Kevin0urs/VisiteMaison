@@ -26,7 +26,9 @@ let auth = null;
 let fsMod = null;
 let authMod = null;
 let unsubscribeHouses = null;
+let unsubscribeAuth = null;
 let initPromise = null;
+let authListeners = new Set();
 
 export function getSyncSettings() {
   try {
@@ -81,14 +83,20 @@ export async function initFirebase() {
     }
     auth = authMod.getAuth(fbApp);
 
-    // Authentification anonyme silencieuse (si activée dans la console Firebase)
-    if (!auth.currentUser) {
-      try {
-        await authMod.signInAnonymously(auth);
-      } catch (err) {
-        // Non bloquant si les règles Firestore autorisent déjà l'accès ou si Auth n'est pas encore activé
-        console.warn('[Firebase] Auth anonyme indisponible :', err?.message || err);
-      }
+    // Récupérer le résultat éventuel d'une redirection mobile Google
+    try {
+      await authMod.getRedirectResult(auth);
+    } catch (err) {
+      console.warn('[Firebase Auth] Redirect result :', err?.message || err);
+    }
+
+    // Notifier l'application des changements d'état de connexion
+    if (!unsubscribeAuth) {
+      unsubscribeAuth = authMod.onAuthStateChanged(auth, (user) => {
+        for (const cb of authListeners) {
+          cb(user);
+        }
+      });
     }
 
     return { db, auth, fsMod, authMod };
@@ -144,11 +152,51 @@ function withTimeout(promise, ms = 10000, label = 'Firebase') {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+export function onAuthChange(callback) {
+  authListeners.add(callback);
+  if (auth) callback(auth.currentUser || null);
+  return () => authListeners.delete(callback);
+}
+
+export function getCurrentUser() {
+  return auth?.currentUser || null;
+}
+
+/**
+ * Connexion Google minimaliste : aucun scope supplémentaire n'est demandé,
+ * uniquement l'identité e-mail de base requise par les règles Firestore.
+ */
+export async function signInWithGoogle() {
+  await withTimeout(initFirebase(), 10000, 'Connexion Firebase');
+  const provider = new authMod.GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+
+  try {
+    const res = await authMod.signInWithPopup(auth, provider);
+    return res.user;
+  } catch (err) {
+    if (err?.code === 'auth/popup-blocked' || err?.code === 'auth/operation-not-supported-in-this-environment') {
+      await authMod.signInWithRedirect(auth, provider);
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function signOutGoogle() {
+  stopCloudListener();
+  if (!auth || !authMod) return;
+  await authMod.signOut(auth);
+}
+
 function formatFirestoreError(err) {
   const code = err?.code || '';
   const msg = String(err?.message || err || '');
   if (code === 'permission-denied' || msg.includes('PERMISSION_DENIED') || msg.includes('Permission denied')) {
-    return 'Accès Firestore refusé (403). Vérifiez dans la console Firebase que Firestore Database est créé et que les règles autorisent la lecture/écriture.';
+    if (!auth?.currentUser) {
+      return 'Connexion Google requise pour accéder aux données partagées.';
+    }
+    return `Accès refusé pour ${auth.currentUser.email || 'ce compte'}. Vérifiez la liste blanche dans les règles Firestore.`;
   }
   if (code === 'unavailable' || msg.includes('offline')) {
     return 'Firebase injoignable. Vos données restent sauvegardées en local.';
@@ -323,6 +371,10 @@ export async function startCloudListener(onRemoteSnapshot, onStatus) {
   onStatus?.('syncing', 'Connexion à Firebase...');
   try {
     await withTimeout(initFirebase(), 10000, 'Connexion Firebase');
+    if (!auth?.currentUser) {
+      onStatus?.('offline', 'Connexion Google requise pour synchroniser');
+      return;
+    }
     const wsId = settings.workspaceId || 'notre-maison';
 
     // 1. Lecture HTTP immédiate (détecte tout de suite un 403 / règles Firestore invalides)
