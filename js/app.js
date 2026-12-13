@@ -51,7 +51,10 @@ const state = {
   search: '',
   pendingImport: null,
   canvasController: null,
-  saveTimer: null
+  saveTimer: null,
+  localSaveTimer: null,
+  dirtyHouseIds: new Set(),
+  syncingHouseIds: new Set()
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -84,25 +87,59 @@ function updateSyncUi(status, message) {
 }
 
 async function persistAndSync(house) {
+  const targetId = house.id;
+  state.syncingHouseIds.add(targetId);
+  const snapshotUpdatedAt = house.updatedAt || new Date().toISOString();
+  house.updatedAt = snapshotUpdatedAt;
   await saveHouse(house);
   try {
     await pushHouseToCloud(house);
+    // Retirer dirty uniquement si aucune nouvelle frappe n'est survenue pendant l'envoi
+    if (house.updatedAt === snapshotUpdatedAt) {
+      state.dirtyHouseIds.delete(targetId);
+    }
   } catch (err) {
     console.warn('[Sync] Push différé (sauvegarde locale OK) :', err?.message || err);
+  } finally {
+    state.syncingHouseIds.delete(targetId);
   }
 }
 
 function scheduleSave(house) {
   const ind = $('#save-indicator');
   ind.textContent = 'Enregistrement...';
+  // Horodater et marquer dirty IMMEDIATEMENT pour empêcher un snapshot distant d'écraser la saisie
+  house.updatedAt = new Date().toISOString();
+  state.dirtyHouseIds.add(house.id);
+
+  // 1. Sauvegarde locale IndexedDB rapide (250 ms)
+  clearTimeout(state.localSaveTimer);
+  state.localSaveTimer = setTimeout(() => {
+    const latest = state.houses.find((h) => h.id === house.id) || house;
+    saveHouse(latest).catch(() => {});
+  }, 250);
+
+  // 2. Envoi Cloud débouncé (900 ms après la dernière frappe)
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(async () => {
-    await persistAndSync(house);
+    const latest = state.houses.find((h) => h.id === house.id) || house;
+    await persistAndSync(latest);
     ind.textContent = 'Enregistré ✓';
     setTimeout(() => {
       if (ind.textContent === 'Enregistré ✓') ind.textContent = '';
     }, 1800);
-  }, 350);
+  }, 900);
+}
+
+async function flushPendingSaves() {
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+  for (const id of Array.from(state.dirtyHouseIds)) {
+    const h = state.houses.find((x) => x.id === id);
+    if (h) await persistAndSync(h);
+  }
 }
 
 /* ==========================================================================
@@ -843,8 +880,14 @@ function showImportPreview(parsed) {
 
 function bindEvents() {
   // Retour accueil
-  $('#btn-back-list').addEventListener('click', () => setView('dashboard'));
-  $('#brand-home').addEventListener('click', () => setView('dashboard'));
+  $('#btn-back-list').addEventListener('click', async () => {
+    await flushPendingSaves();
+    setView('dashboard');
+  });
+  $('#brand-home').addEventListener('click', async () => {
+    await flushPendingSaves();
+    setView('dashboard');
+  });
 
   // Recherche & Filtres
   $('#search-houses').addEventListener('input', (e) => {
@@ -1386,7 +1429,14 @@ function updateAuthUi(user) {
     if (state.houses.length === 0) return showToast('Aucune fiche locale à envoyer');
     updateSyncUi('syncing', 'Envoi des fiches locales vers Firebase...');
     try {
+      // Actualiser updatedAt sur l'envoi forcé pour garantir que la version locale écrase une donnée partielle distante
+      const now = new Date().toISOString();
+      for (const h of state.houses) {
+        h.updatedAt = now;
+        await saveHouse(h);
+      }
       const count = await pushAllLocalHouses(state.houses);
+      state.dirtyHouseIds.clear();
       updateSyncUi('online', `${count} fiche(s) synchronisée(s)`);
       showToast(`${count} fiche(s) envoyée(s) vers le Cloud !`);
     } catch (err) {
@@ -1481,8 +1531,12 @@ async function mergeRemoteHousesInternal(remoteHouses, deletedIds = []) {
     }
   }
 
-  // Ajouts & mises à jour distantes (fusion par horodatage updatedAt, sans jamais dupliquer un ID)
+  // Ajouts & mises à jour distantes (fusion par horodatage updatedAt, sans jamais dupliquer un ID
+  // ni écraser une fiche en cours de saisie ou d'envoi local)
   for (const remote of remoteHouses) {
+    if (state.dirtyHouseIds.has(remote.id) || state.syncingHouseIds.has(remote.id)) {
+      continue;
+    }
     const localIdx = state.houses.findIndex((h) => h.id === remote.id);
     const local = localIdx >= 0 ? state.houses[localIdx] : null;
     const remoteTime = new Date(remote.updatedAt || 0).getTime();
@@ -1493,6 +1547,10 @@ async function mergeRemoteHousesInternal(remoteHouses, deletedIds = []) {
       if ((remote.photoCount || 0) !== mergedPhotos.length || !local) {
         const cloudPhotos = await fetchHousePhotosFromCloud(remote.id).catch(() => null);
         if (cloudPhotos) mergedPhotos = cloudPhotos;
+      }
+      // Vérifier une seconde fois après await que l'utilisateur n'a pas commencé à modifier cette fiche
+      if (state.dirtyHouseIds.has(remote.id) || state.syncingHouseIds.has(remote.id)) {
+        continue;
       }
       const merged = { ...remote, photos: mergedPhotos };
       // Re-calculer l'index après l'await pour éviter toute insertion en doublon
