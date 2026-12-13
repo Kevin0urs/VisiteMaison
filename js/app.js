@@ -861,7 +861,7 @@ function bindEvents() {
     });
   });
 
-  // Nouvelle visite
+  // Nouvelle visite : enregistrée localement immédiatement, synchronisée dès la 1re modification
   const createNew = async () => {
     const house = createEmptyHouse();
     if (!state.houses.some((x) => x.id === house.id)) {
@@ -869,8 +869,8 @@ function bindEvents() {
     }
     setView('house', house.id);
     switchTab('express');
-    showToast('Nouvelle fiche créée');
-    await persistAndSync(house);
+    showToast('Nouvelle fiche créée (sera synchronisée dès votre 1re saisie)');
+    await saveHouse(house);
   };
   $('#btn-new-house').addEventListener('click', createNew);
   $('#btn-empty-new').addEventListener('click', createNew);
@@ -1459,7 +1459,16 @@ function updateAuthUi(user) {
    Synchronisation temps réel Firebase -> État local + Sauvegarde IndexedDB
    ========================================================================== */
 
-async function mergeRemoteHouses(remoteHouses, deletedIds = []) {
+let mergeQueue = Promise.resolve();
+
+function mergeRemoteHouses(remoteHouses, deletedIds = []) {
+  mergeQueue = mergeQueue
+    .then(() => mergeRemoteHousesInternal(remoteHouses, deletedIds))
+    .catch((err) => console.warn('[Sync] Erreur fusion :', err?.message || err));
+  return mergeQueue;
+}
+
+async function mergeRemoteHousesInternal(remoteHouses, deletedIds = []) {
   let changed = false;
 
   // Suppressions distantes
@@ -1472,7 +1481,7 @@ async function mergeRemoteHouses(remoteHouses, deletedIds = []) {
     }
   }
 
-  // Ajouts & mises à jour distantes (fusion par horodatage updatedAt)
+  // Ajouts & mises à jour distantes (fusion par horodatage updatedAt, sans jamais dupliquer un ID)
   for (const remote of remoteHouses) {
     const localIdx = state.houses.findIndex((h) => h.id === remote.id);
     const local = localIdx >= 0 ? state.houses[localIdx] : null;
@@ -1486,11 +1495,26 @@ async function mergeRemoteHouses(remoteHouses, deletedIds = []) {
         if (cloudPhotos) mergedPhotos = cloudPhotos;
       }
       const merged = { ...remote, photos: mergedPhotos };
-      if (localIdx >= 0) state.houses[localIdx] = merged;
+      // Re-calculer l'index après l'await pour éviter toute insertion en doublon
+      const curIdx = state.houses.findIndex((h) => h.id === remote.id);
+      if (curIdx >= 0) state.houses[curIdx] = merged;
       else state.houses.push(merged);
       await saveHouse(merged); // Sauvegarde locale de secours systématique
       changed = true;
     }
+  }
+
+  // Déduplication de sécurité par ID (conserve la version la plus récente)
+  const dedup = new Map();
+  for (const h of state.houses) {
+    const prev = dedup.get(h.id);
+    if (!prev || new Date(h.updatedAt || 0) >= new Date(prev.updatedAt || 0)) {
+      dedup.set(h.id, h);
+    }
+  }
+  if (dedup.size !== state.houses.length) {
+    state.houses = Array.from(dedup.values());
+    changed = true;
   }
 
   if (changed) {
